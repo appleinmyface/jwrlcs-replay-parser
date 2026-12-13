@@ -44,3 +44,31 @@ test("denies unauthenticated parsing without reading or saving a replay", async 
     await new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
   }
 });
+
+test("returns file errors from isolated decoders and releases the parser after failure", async (t) => {
+  const server = createReplayServer();
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  const endpoint = "http://127.0.0.1:" + server.address().port;
+  const send = globalThis.fetch;
+  const originalEnv = process.env;
+  process.env = { ...originalEnv, SUPABASE_URL: "https://example.test", SUPABASE_PUBLISHABLE_KEY: "test" };
+  t.after(() => { process.env = originalEnv; });
+  t.mock.method(globalThis, "fetch", async (url) => Response.json(
+    url.endsWith("/user") ? { id: "test" } : [
+      { administrator_role: "owner", is_verified: true, verified_at: "2026-01-01" },
+    ],
+  ));
+
+  for (const name of ["invalid.replay", "next.replay"]) {
+    const body = new FormData();
+    body.append("replays[]", new Blob(["invalid"]), name);
+    const response = await send(endpoint + "/parse-series", {
+      method: "POST", headers: { Authorization: "Bearer test" }, body,
+    });
+    assert.equal(response.status, 422);
+    const error = await response.json();
+    assert.equal(error.error, "REPLAY_PARSE_FAILED");
+    assert.equal(error.details.file_name, name);
+  }
+});
