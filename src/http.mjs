@@ -1,6 +1,7 @@
 import { HttpError, publicError } from "./errors.mjs";
 import { requireAdministrator } from "./auth.mjs";
-import { parseReplayFiles } from "./parser.mjs";
+import { fork } from "node:child_process";
+import { assembleSeries } from "./parser.mjs";
 
 function numberSetting(name, fallback) {
   const value = Number(process.env[name] ?? fallback);
@@ -100,6 +101,51 @@ async function readReplayForm(nodeRequest) {
   return { files, matchId };
 }
 
+// Each replay expands into a large WASM heap and network frame graph.
+// Wait for the worker to exit and release both before starting another game.
+function parseInWorker(file) {
+  return new Promise((resolve, reject) => {
+    const worker = fork(new URL("./game-worker.mjs", import.meta.url), {
+      serialization: "advanced",
+      execArgv: ["--max-old-space-size=192"],
+      env: {},
+    });
+    let result;
+    worker.once("message", (message) => { result = message; });
+    worker.once("error", reject);
+    worker.send(file);
+    worker.once("exit", (code) => {
+      if (code !== 0 || !result) {
+        reject(new Error("Replay worker exited without a result."));
+      } else if (result.error) {
+        const { status, code, message, details } = result.error;
+        reject(new HttpError(status, code, message, details));
+      } else {
+        resolve(result.game);
+      }
+    });
+  });
+}
+
+let parsing = false;
+
+async function parseUpload(request) {
+  if (parsing) {
+    throw new HttpError(429, "PARSER_BUSY", "Another series is being parsed. Try again shortly.");
+  }
+  parsing = true;
+  try {
+    const { files, matchId } = await readReplayForm(request);
+    const games = [];
+    for (const file of files) {
+      games.push(await parseInWorker(file));
+    }
+    return assembleSeries(games, matchId);
+  } finally {
+    parsing = false;
+  }
+}
+
 export async function handleRequest(request, response) {
   const origin = request.headers.origin ?? "";
   if (!isOriginAllowed(origin)) {
@@ -115,7 +161,7 @@ export async function handleRequest(request, response) {
     return response.end();
   }
   if (request.method === "GET" && request.url === "/health") {
-    return sendJson(response, 200, { ok: true, service: "jwrlcs-replay-parser", contract_version: "0.3.0" });
+    return sendJson(response, 200, { ok: true, service: "jwrlcs-replay-parser", contract_version: "0.3.0" }, cors);
   }
   if (request.method !== "POST" || request.url?.split("?")[0] !== "/parse-series") {
     return sendJson(response, 404, { error: "NOT_FOUND", message: "Route not found." }, cors);
@@ -123,8 +169,7 @@ export async function handleRequest(request, response) {
 
   try {
     await requireAdministrator(request.headers.authorization);
-    const { files, matchId } = await readReplayForm(request);
-    const parsed = parseReplayFiles(files, matchId);
+    const parsed = await parseUpload(request);
     return sendJson(response, 200, parsed, cors);
   } catch (error) {
     const result = publicError(error);
